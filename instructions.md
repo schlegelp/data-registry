@@ -22,6 +22,10 @@ git repository (or folder) as `<project>`, and the same name every time.
 Read the file from that location. Do not copy or link it into the project;
 keep the key in the project's code or notes.
 
+Run `path` at the start of each task that reads a registry file, even if you
+already know where it is. This includes files used by code you run. Never
+hard-code a path into `data/`.
+
 ## Adding a new file
 
 Download to a temporary place, then:
@@ -38,6 +42,18 @@ Download to a temporary place, then:
   and library call, or the script and its inputs. Never include tokens or keys.
 - `--move` removes the original. Only use it for files you just created.
   For files the user already had, ask first.
+
+## Large files found elsewhere
+
+If you come across a large data file outside the registry, tell the user and
+suggest adding it. Don't add it without a yes.
+
+- Work out where it came from. If you can't, say so, and record "origin unknown"
+  plus the old path as the source. Don't guess.
+- Copy by default. Use `--move` only if the user agrees, after checking what else
+  uses the old path.
+- If `add` says the content is already registered, use that entry. Ask before
+  deleting the extra copy.
 
 ## Rules
 
