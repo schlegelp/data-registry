@@ -1,8 +1,11 @@
 import contextlib
+import functools
+import http.server
 import io
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -106,6 +109,49 @@ class RegistryTest(unittest.TestCase):
         code, out = self.add(folder, "ds/1/parts")
         self.assertEqual(code, 0)
         self.assertTrue(out.strip().endswith("ds/1/parts/data"))
+        self.assertEqual(self.run_cli("check")[0], 0)
+
+    def test_offload_and_restore(self):
+        os.environ["no_proxy"] = "127.0.0.1"
+
+        class Quiet(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+        handler = functools.partial(Quiet, directory=str(self.src.parent))
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/edges.csv"
+        self.run_cli("add", str(self.src), "ds/1/edges", "--kind", "download",
+                     "--source", url, "--description", "Edges")
+
+        self.assertIn("ds/1/edges", self.run_cli("stale", "--days", "0")[1])
+        self.run_cli("keep", "ds/1/edges")
+        self.assertEqual(self.run_cli("offload", "ds/1/edges")[0], 1)
+        self.run_cli("keep", "ds/1/edges", "--off")
+
+        self.assertEqual(self.run_cli("offload", "ds/1/edges")[0], 0)
+        self.assertFalse(self.stored().exists())
+        self.assertEqual(self.run_cli("check")[0], 0)
+        self.assertIn("restore", self.run_cli("path", "ds/1/edges", "--no-record")[1])
+
+        original = self.src.read_text()
+        self.src.write_text("a,b\n9,9\n")  # server now has other content
+        self.assertEqual(self.run_cli("restore", "ds/1/edges")[0], 1)
+        self.assertFalse(self.stored().exists())
+        self.src.write_text(original)
+        self.assertEqual(self.run_cli("restore", "ds/1/edges")[0], 0)
+        self.assertTrue(registry.is_locked(self.stored()))
+        self.assertEqual(self.run_cli("check")[0], 0)
+
+    def test_offload_refused(self):
+        self.add()  # URL does not serve this file
+        self.src.write_text("query result")
+        self.run_cli("add", str(self.src), "ds/1/query", "--kind", "query",
+                     "--source", "some query", "--description", "Q")
+        self.assertEqual(self.run_cli("offload", "ds/1/query", "--force")[0], 1)
         self.assertEqual(self.run_cli("check")[0], 0)
 
 

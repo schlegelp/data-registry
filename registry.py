@@ -17,6 +17,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import urllib.request
 from pathlib import Path
 
 try:
@@ -150,6 +151,123 @@ def entry_path(folder, info):
     return folder / "data"
 
 
+def unlock(path):
+    if IMMUTABLE and hasattr(os, "chflags"):
+        os.chflags(path, path.stat().st_flags & ~IMMUTABLE)
+    os.chmod(path, 0o644)
+
+
+def restorable_file(info):
+    """The one file of an entry that can be downloaded again, or an error."""
+    if info["kind"] != "download" or not info["source"].startswith(("https://", "http://")):
+        raise RegistryError("Only downloads with an http(s) URL as source can be offloaded.")
+    if len(info["files"]) != 1:
+        raise RegistryError("Only single-file entries can be offloaded.")
+    return info["files"][0]
+
+
+def open_url(url):
+    request = urllib.request.Request(url, headers={"User-Agent": "data-registry"})
+    return urllib.request.urlopen(request, timeout=60)
+
+
+def last_used(info):
+    times = [info["added"], info.get("restored")]
+    times += [project["last_used"] for project in info["projects"]]
+    return max(datetime.datetime.fromisoformat(str(t)) for t in times if t)
+
+
+def size_mb(info):
+    return sum(f["size"] for f in info["files"]) / 1e6
+
+
+def cmd_stale(args):
+    cutoff = datetime.datetime.now().astimezone() - datetime.timedelta(days=args.days)
+    hits = []
+    for folder in entry_dirs():
+        info = read_info(folder)
+        if not info.get("offloaded") and not info.get("keep") and last_used(info) <= cutoff:
+            hits.append(info)
+    for info in sorted(hits, key=size_mb, reverse=True):
+        try:
+            restorable_file(info)
+            note = "can offload"
+        except RegistryError:
+            note = "cannot offload"
+        print(f"{size_mb(info):>10,.1f} MB  {last_used(info):%Y-%m-%d}  {note:<14}  {info['key']}")
+    print(f"{len(hits)} entries not used for {args.days} days.")
+
+
+def cmd_keep(args):
+    with write_lock():
+        folder, info = load(args.key)
+        if bool(info.get("keep")) != (not args.off):
+            info["keep"] = not args.off
+            log(info, args.by, "keep removed" if args.off else "marked keep")
+            write_info(folder, info)
+
+
+def cmd_offload(args):
+    with write_lock():
+        folder, info = load(args.key)
+        if info.get("offloaded"):
+            raise RegistryError("Already offloaded.")
+        if info.get("keep"):
+            raise RegistryError("Marked keep. Remove that first with `keep KEY --off`.")
+        record = restorable_file(info)
+        path = folder / "data" / record["path"]
+        if not path.is_file() or sha256(path) != record["sha256"]:
+            raise RegistryError("File is missing or changed. Run `check` first.")
+        if not args.force:
+            try:
+                with open_url(info["source"]) as response:
+                    length = response.headers.get("Content-Length")
+            except (OSError, ValueError) as error:
+                raise RegistryError(f"URL does not answer, so the file is kept: {error}")
+            if length is not None and int(length) != record["size"]:
+                raise RegistryError(
+                    f"URL now serves {length} bytes, not {record['size']}. File is kept."
+                )
+        # Mark first: if deleting fails, `check` will point out the leftover file
+        info["offloaded"] = now()
+        log(info, args.by, "offloaded", forced=args.force)
+        write_info(folder, info)
+        unlock(path)
+        path.unlink()
+    print(f"Offloaded {args.key} ({record['size'] / 1e6:,.1f} MB).")
+
+
+def cmd_restore(args):
+    folder, info = load(args.key)
+    if not info.get("offloaded"):
+        raise RegistryError("Not offloaded.")
+    record = restorable_file(info)
+    staging = Path(tempfile.mkdtemp(dir=DATA, prefix=".staging-"))
+    try:
+        temp = staging / "download"
+        with open_url(info["source"]) as response, open(temp, "wb") as out:
+            shutil.copyfileobj(response, out, 8 * 1024 * 1024)
+        if temp.stat().st_size != record["size"] or sha256(temp) != record["sha256"]:
+            raise RegistryError(
+                "Download differs from the original file, so it was thrown away. "
+                "The source may have changed."
+            )
+        with write_lock():
+            folder, info = load(args.key)
+            path = folder / "data" / record["path"]
+            if info.get("offloaded"):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(temp, path)
+                lock(path)
+                del info["offloaded"]
+                info["restored"] = now()
+                log(info, args.by, "restored")
+                write_info(folder, info)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    print(entry_path(folder, info))
+
+
 def cmd_add(args):
     source = Path(args.path).expanduser().absolute()
     key = check_key(args.key.strip("/"))
@@ -181,7 +299,10 @@ def cmd_add(args):
         for other in entry_dirs():
             existing = read_info(other)
             if sorted(r["sha256"] for r in existing["files"]) == wanted:
-                raise RegistryError(f"Same content is already registered as '{existing['key']}'.")
+                hint = " (offloaded: use `restore`)" if existing.get("offloaded") else ""
+                raise RegistryError(
+                    f"Same content is already registered as '{existing['key']}'{hint}."
+                )
 
         staging = Path(tempfile.mkdtemp(dir=DATA, prefix=".staging-"))
         try:
@@ -242,7 +363,8 @@ def cmd_find(args):
         return
     for info in hits:
         size = sum(f["size"] for f in info["files"]) / 1e6
-        print(f"{info['key']}  ({size:,.1f} MB)\n    {info['description']}")
+        state = ", offloaded" if info.get("offloaded") else ""
+        print(f"{info['key']}  ({size:,.1f} MB{state})\n    {info['description']}")
     if not hits:
         print("No matches.")
 
@@ -255,6 +377,8 @@ def cmd_show(args):
 def cmd_path(args):
     with write_lock():
         folder, info = load(args.key)
+        if info.get("offloaded"):
+            raise RegistryError(f"Offloaded. Run `restore {args.key}` first.")
         for record in info["files"]:
             path = folder / "data" / record["path"]
             if not path.is_file() or path.stat().st_size != record["size"]:
@@ -286,6 +410,10 @@ def check_entry(folder, quick, relock):
     listed = {record["path"] for record in info["files"]}
     for record in info["files"]:
         path = folder / "data" / record["path"]
+        if info.get("offloaded"):
+            if path.exists():
+                problems.append(f"marked offloaded but still there: {record['path']}")
+            continue
         if not path.is_file() or path.is_symlink():
             problems.append(f"missing: {record['path']}")
             continue
@@ -384,13 +512,31 @@ def main(argv=None):
     note.add_argument("--source")
     note.set_defaults(func=cmd_note)
 
+    stale = subs.add_parser("stale", help="list entries not used for a while")
+    stale.add_argument("--days", type=int, default=180)
+    stale.set_defaults(func=cmd_stale)
+
+    keep = subs.add_parser("keep", help="never offload this entry")
+    keep.add_argument("key")
+    keep.add_argument("--off", action="store_true")
+    keep.set_defaults(func=cmd_keep)
+
+    offload = subs.add_parser("offload", help="delete the data, keep the notes")
+    offload.add_argument("key")
+    offload.add_argument("--force", action="store_true", help="skip the URL check")
+    offload.set_defaults(func=cmd_offload)
+
+    restore = subs.add_parser("restore", help="download an offloaded file again")
+    restore.add_argument("key")
+    restore.set_defaults(func=cmd_restore)
+
     check = subs.add_parser("check", help="integrity check")
     check.add_argument("keys", nargs="*")
     check.add_argument("--quick", action="store_true", help="skip checksums")
     check.add_argument("--relock", action="store_true", help="re-lock unchanged files")
     check.set_defaults(func=cmd_check)
 
-    for sub in (add, path, note):
+    for sub in (add, path, note, keep, offload, restore):
         sub.add_argument("--by", default=default_by, help="who is making the change")
 
     args = parser.parse_args(argv)

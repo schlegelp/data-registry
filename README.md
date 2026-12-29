@@ -30,6 +30,10 @@ separately: this is not a backup tool.
     registry.py path KEY --project NAME   (or --no-record)
     registry.py note KEY [--description ...] [--source ...]
     registry.py check [KEY...] [--quick] [--relock]
+    registry.py stale [--days 180]
+    registry.py keep KEY [--off]
+    registry.py offload KEY [--force]
+    registry.py restore KEY
 
 Run `check` now and then. It re-reads every file, so it takes a while for large
 collections; `--quick` only looks at sizes, locks and stray files.

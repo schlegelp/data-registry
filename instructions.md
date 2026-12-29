@@ -55,6 +55,17 @@ suggest adding it. Don't add it without a yes.
 - If `add` says the content is already registered, use that entry. Ask before
   deleting the extra copy.
 
+## Freeing space
+
+`stale --days 180` lists entries not used for a while. `offload <key>` deletes
+the data but keeps the notes. It works only for single files downloaded from a
+URL. `restore <key>` downloads the file again and checks it is identical.
+
+- Never run `offload` unless the user says yes to those keys. Never use `--force`.
+- Use `keep <key>` when the user wants a file protected.
+- If `path` says an entry is offloaded, run `restore <key>`. Tell the user first
+  if the file is over 1 GB. If `restore` fails, stop and tell the user.
+
 ## Rules
 
 - Never edit, unlock, move or delete anything inside `data/`.
